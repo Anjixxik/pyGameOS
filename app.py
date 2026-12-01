@@ -1,12 +1,21 @@
 import os
-
 from flask import Flask, request
 from flask_socketio import SocketIO, emit
+import random
+import threading
+import time
 
 
 app = Flask(__name__)
 socketio = SocketIO(app)
 players = {}
+game_state = {
+	"leftY": 228, "rightY": 228, "leftScore": 0, "rightScore": 0,
+	"winner": "", "serveTimer": 0,
+	"ball": {"x": 450, "y": 280, "radius": 8, "vx": 350, "vy": 90},
+}
+player_inputs = {1: 0, 2: 0}
+game_lock = threading.Lock()
 
 PAGE = r"""<!doctype html>
 <html lang="cs">
@@ -57,7 +66,7 @@ PAGE = r"""<!doctype html>
 			<canvas id="game" width="900" height="560" aria-label="Hra Pong"></canvas>
 			<div class="controls">
 				<div class="player"><span class="dot blue"></span><span>Hráč 1</span><span class="keys"><kbd>W</kbd><kbd>S</kbd></span></div>
-				<div class="middle"><span>POHYB</span><span><kbd>MEZERNÍK</kbd> pauza</span></div>
+				<div class="middle"><span>POHYB</span><span>První do 7 bodů</span></div>
 				<div class="player right"><span class="keys"><kbd>↑</kbd><kbd>↓</kbd></span><span>Hráč 2</span><span class="dot pink"></span></div>
 			</div>
 		</section>
@@ -69,80 +78,28 @@ PAGE = r"""<!doctype html>
 		(() => {
 			const socket = io();
 			let playerNumber = 0;
-			const playerInputs = { 1: 0, 2: 0 };
+			let playerInputs = { 1: 0, 2: 0 };
+			let lastState = null;
 			socket.on("player_assignment", (data) => {
 				playerNumber = data.player;
 				document.querySelector(".eyebrow").textContent = `Lokální hra · Hráč ${playerNumber}`;
 			});
 			socket.on("player_input", (data) => { playerInputs[data.player] = data.direction; });
+			socket.on("game_state", (state) => { lastState = state; });
 			const canvas = document.getElementById("game");
 			const ctx = canvas.getContext("2d");
 			const W = canvas.width, H = canvas.height;
 			const paddle = { width: 12, height: 104, speed: 440 };
-			const keys = new Set();
 			const game = {
 				leftY: H / 2 - paddle.height / 2, rightY: H / 2 - paddle.height / 2,
-				leftScore: 0, rightScore: 0, paused: false, winner: "", serveTimer: 0,
+				leftScore: 0, rightScore: 0, winner: "", serveTimer: 0,
 				ball: { x: W / 2, y: H / 2, radius: 8, vx: 350, vy: 90 }
 			};
 
-			function serve(direction) {
-				Object.assign(game.ball, { x: W / 2, y: H / 2, vx: 350 * direction, vy: Math.random() * 180 - 90 });
-				game.serveTimer = 0.8;
-			}
-
-			function restart() {
-				game.leftScore = game.rightScore = 0;
-				game.winner = "";
-				game.paused = false;
-				game.leftY = game.rightY = H / 2 - paddle.height / 2;
-				serve(Math.random() < 0.5 ? -1 : 1);
-			}
-
-			function scorePoint(side) {
-				if (side === "left") game.leftScore++;
-				else game.rightScore++;
-				const score = side === "left" ? game.leftScore : game.rightScore;
-				if (score === 7) {
-					game.winner = side === "left" ? "Hráč 1" : "Hráč 2";
-					game.ball.vx = game.ball.vy = 0;
-				} else serve(side === "left" ? 1 : -1);
-			}
-
-			function update(dt) {
-				if (game.paused || game.winner) return;
-				const leftMove = playerInputs[1];
-				const rightMove = playerInputs[2];
-				game.leftY = Math.max(16, Math.min(H - paddle.height - 16, game.leftY + leftMove * paddle.speed * dt));
-				game.rightY = Math.max(16, Math.min(H - paddle.height - 16, game.rightY + rightMove * paddle.speed * dt));
-				if (game.serveTimer > 0) { game.serveTimer = Math.max(0, game.serveTimer - dt); return; }
-
-				const ball = game.ball;
-				ball.x += ball.vx * dt;
-				ball.y += ball.vy * dt;
-				if (ball.y - ball.radius <= 12 || ball.y + ball.radius >= H - 12) {
-					ball.vy *= -1;
-					ball.y = Math.max(12 + ball.radius, Math.min(H - 12 - ball.radius, ball.y));
-				}
-
-				const leftX = 44, rightX = W - 44 - paddle.width;
-				if (ball.vx < 0 && ball.x - ball.radius <= leftX + paddle.width && ball.x > leftX &&
-						ball.y + ball.radius >= game.leftY && ball.y - ball.radius <= game.leftY + paddle.height) {
-					const offset = (ball.y - (game.leftY + paddle.height / 2)) / (paddle.height / 2);
-					const speed = Math.min(650, Math.hypot(ball.vx, ball.vy) * 1.06), angle = offset * 0.95;
-					ball.vx = Math.abs(Math.cos(angle) * speed);
-					ball.vy = Math.sin(angle) * speed;
-					ball.x = leftX + paddle.width + ball.radius;
-				} else if (ball.vx > 0 && ball.x + ball.radius >= rightX && ball.x < rightX + paddle.width &&
-									 ball.y + ball.radius >= game.rightY && ball.y - ball.radius <= game.rightY + paddle.height) {
-					const offset = (ball.y - (game.rightY + paddle.height / 2)) / (paddle.height / 2);
-					const speed = Math.min(650, Math.hypot(ball.vx, ball.vy) * 1.06), angle = offset * 0.95;
-					ball.vx = -Math.abs(Math.cos(angle) * speed);
-					ball.vy = Math.sin(angle) * speed;
-					ball.x = rightX - ball.radius;
-				}
-				if (ball.x < -ball.radius) scorePoint("right");
-				else if (ball.x > W + ball.radius) scorePoint("left");
+			function applyState(state) {
+				if (!state) return;
+				Object.assign(game, state);
+				Object.assign(game.ball, state.ball);
 			}
 
 			function draw() {
@@ -163,13 +120,13 @@ PAGE = r"""<!doctype html>
 				ctx.beginPath(); ctx.arc(game.ball.x, game.ball.y, game.ball.radius, 0, Math.PI * 2);
 				ctx.shadowBlur = 22; ctx.shadowColor = "#fff"; ctx.fillStyle = "#fff"; ctx.fill(); ctx.shadowBlur = 0;
 
-				if (game.paused || game.winner || game.serveTimer > 0) {
+				if (game.winner || game.serveTimer > 0) {
 					ctx.fillStyle = "#080b14a8"; ctx.fillRect(0, 0, W, H); ctx.fillStyle = "#f3f6ff";
 					ctx.font = "800 30px system-ui, sans-serif";
-					const title = game.winner ? `${game.winner} vyhrává!` : game.paused ? "Pauza" : "Připrav se!";
+					const title = game.winner ? `${game.winner} vyhrává!` : "Připrav se!";
 					ctx.fillText(title, W / 2, H / 2 - 12); ctx.fillStyle = "#aab6d0";
 					ctx.font = "500 15px system-ui, sans-serif";
-					const subtitle = game.winner ? "Nová hra: Enter" : game.paused ? "Pokračovat: mezerník" : "";
+					const subtitle = game.winner ? "Nová hra: Enter" : "";
 					if (subtitle) ctx.fillText(subtitle, W / 2, H / 2 + 25);
 				}
 			}
@@ -177,25 +134,23 @@ PAGE = r"""<!doctype html>
 			let previousTime = 0;
 			function frame(time) {
 				const dt = Math.min((time - previousTime) / 1000 || 0, 1 / 30);
-				previousTime = time; update(dt); draw(); requestAnimationFrame(frame);
+				previousTime = time; applyState(lastState); draw(); requestAnimationFrame(frame);
 			}
 			window.addEventListener("keydown", (event) => {
 				const key = event.key.toLowerCase();
-				if (["arrowup", "arrowdown", " "].includes(key)) event.preventDefault();
-				if (key === " " && !event.repeat && !game.winner) game.paused = !game.paused;
-				if (key === "enter" && game.winner) restart();
-				if ((key === "w" || key === "s") && playerNumber) {
-					socket.emit("player_input", { direction: key === "w" ? -1 : 1, pressed: true });
-				}
+				if (["arrowup", "arrowdown"].includes(key)) event.preventDefault();
+				if (key === "enter" && game.winner) socket.emit("restart_game");
+				if ((key === "w" || key === "s" || key === "arrowup" || key === "arrowdown") && playerNumber)
+					socket.emit("player_input", { direction: key === "w" || key === "arrowup" ? -1 : 1, pressed: true });
 			});
 			window.addEventListener("keyup", (event) => {
 				const key = event.key.toLowerCase();
-				if ((key === "w" || key === "s") && playerNumber) socket.emit("player_input", { direction: key === "w" ? -1 : 1, pressed: false });
+				if ((key === "w" || key === "s" || key === "arrowup" || key === "arrowdown") && playerNumber)
+					socket.emit("player_input", { direction: key === "w" || key === "arrowup" ? -1 : 1, pressed: false });
 			});
 			window.addEventListener("blur", () => {
 				if (playerNumber) socket.emit("player_input", { direction: 0, pressed: false });
 			});
-			serve(Math.random() < 0.5 ? -1 : 1);
 			requestAnimationFrame(frame);
 		})();
 	</script>
@@ -216,6 +171,7 @@ def assign_player():
 			return False
 		players[request.sid] = player
 		emit("player_assignment", {"player": player})
+		emit("game_state", game_state)
 
 
 @socketio.on("player_input")
@@ -226,15 +182,151 @@ def relay_player_input(data):
 		direction = data.get("direction")
 		if direction not in (-1, 1):
 			direction = 0
+		with game_lock:
+			player_inputs[player] = direction
 		emit("player_input", {"player": player, "direction": direction}, broadcast=True)
+
+
+@socketio.on("restart_game")
+def restart_game():
+	if players.get(request.sid) not in (1, 2) or not game_state["winner"]:
+		return
+	with game_lock:
+		game_state.update(leftY=228, rightY=228, leftScore=0, rightScore=0, winner="", serveTimer=0.8)
+		game_state["ball"].update(x=450, y=280, vx=350 * random.choice((-1, 1)), vy=random.uniform(-90, 90))
+		socketio.emit("game_state", game_state)
 
 
 @socketio.on("disconnect")
 def release_player():
 		player = players.pop(request.sid, None)
 		if player:
+			with game_lock:
+				player_inputs[player] = 0
 			emit("player_input", {"player": player, "direction": 0}, broadcast=True)
 
 
+def run_game():
+	previous = time.monotonic()
+	while True:
+		time.sleep(1 / 60)
+		now = time.monotonic()
+		dt = min(now - previous, 1 / 30)
+		previous = now
+		with game_lock:
+			if not game_state["winner"]:
+				game_state["leftY"] = max(16, min(440, game_state["leftY"] + player_inputs[1] * 440 * dt))
+				game_state["rightY"] = max(16, min(440, game_state["rightY"] + player_inputs[2] * 440 * dt))
+				if game_state["serveTimer"] > 0:
+					game_state["serveTimer"] = max(0, game_state["serveTimer"] - dt)
+				else:
+					ball = game_state["ball"]
+					ball["x"] += ball["vx"] * dt
+					ball["y"] += ball["vy"] * dt
+					if ball["y"] - 8 <= 12 or ball["y"] + 8 >= 548:
+						ball["vy"] *= -1
+						ball["y"] = max(20, min(540, ball["y"]))
+					for side, x, paddle_y, direction in (("left", 44, game_state["leftY"], 1), ("right", 844, game_state["rightY"], -1)):
+						if ball["vx"] * direction < 0 and x <= ball["x"] <= x + 20 and paddle_y <= ball["y"] + 8 and ball["y"] - 8 <= paddle_y + 104:
+							offset = (ball["y"] - (paddle_y + 52)) / 52
+							speed = min(650, (ball["vx"] ** 2 + ball["vy"] ** 2) ** 0.5 * 1.06)
+							angle = offset * 0.95
+							ball["vx"], ball["vy"] = direction * abs(__import__("math").cos(angle) * speed), __import__("math").sin(angle) * speed
+							ball["x"] = x + 20 if side == "left" else x - 8
+					if ball["x"] < -8 or ball["x"] > 908:
+						side = "left" if ball["x"] > 908 else "right"
+						key = "leftScore" if side == "left" else "rightScore"
+						game_state[key] += 1
+						if game_state[key] == 7:
+							game_state["winner"] = "Hráč 1" if side == "left" else "Hráč 2"
+							ball["vx"] = ball["vy"] = 0
+						else:
+							ball.update(x=450, y=280, vx=350 if side == "left" else -350, vy=random.uniform(-90, 90))
+							game_state["serveTimer"] = 0.8
+			socketio.emit("game_state", game_state)
+
+
 if __name__ == "__main__":
+		threading.Thread(target=run_game, daemon=True).start()
+		socketio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
+
+		players[request.sid] = player
+		emit("player_assignment", {"player": player})
+		emit("game_state", game_state)
+
+
+@socketio.on("player_input")
+def relay_player_input(data):
+		player = players.get(request.sid)
+		if player is None:
+			return
+		direction = data.get("direction")
+		if direction not in (-1, 1):
+			direction = 0
+		with game_lock:
+			player_inputs[player] = direction
+		emit("player_input", {"player": player, "direction": direction}, broadcast=True)
+
+
+@socketio.on("restart_game")
+def restart_game():
+	if players.get(request.sid) not in (1, 2) or not game_state["winner"]:
+		return
+	with game_lock:
+		game_state.update(leftY=228, rightY=228, leftScore=0, rightScore=0, winner="", serveTimer=0.8)
+		game_state["ball"].update(x=450, y=280, vx=350 * random.choice((-1, 1)), vy=random.uniform(-90, 90))
+		socketio.emit("game_state", game_state)
+
+
+@socketio.on("disconnect")
+def release_player():
+		player = players.pop(request.sid, None)
+		if player:
+			with game_lock:
+				player_inputs[player] = 0
+			emit("player_input", {"player": player, "direction": 0}, broadcast=True)
+
+
+def run_game():
+	previous = time.monotonic()
+	while True:
+		time.sleep(1 / 60)
+		now = time.monotonic()
+		dt = min(now - previous, 1 / 30)
+		previous = now
+		with game_lock:
+			if not game_state["winner"]:
+				game_state["leftY"] = max(16, min(440, game_state["leftY"] + player_inputs[1] * 440 * dt))
+				game_state["rightY"] = max(16, min(440, game_state["rightY"] + player_inputs[2] * 440 * dt))
+				if game_state["serveTimer"] > 0:
+					game_state["serveTimer"] = max(0, game_state["serveTimer"] - dt)
+				else:
+					ball = game_state["ball"]
+					ball["x"] += ball["vx"] * dt
+					ball["y"] += ball["vy"] * dt
+					if ball["y"] - 8 <= 12 or ball["y"] + 8 >= 548:
+						ball["vy"] *= -1
+						ball["y"] = max(20, min(540, ball["y"]))
+					for side, x, paddle_y, direction in (("left", 44, game_state["leftY"], 1), ("right", 844, game_state["rightY"], -1)):
+						if ball["vx"] * direction < 0 and x <= ball["x"] <= x + 20 and paddle_y <= ball["y"] + 8 and ball["y"] - 8 <= paddle_y + 104:
+							offset = (ball["y"] - (paddle_y + 52)) / 52
+							speed = min(650, (ball["vx"] ** 2 + ball["vy"] ** 2) ** 0.5 * 1.06)
+							angle = offset * 0.95
+							ball["vx"], ball["vy"] = direction * abs(__import__("math").cos(angle) * speed), __import__("math").sin(angle) * speed
+							ball["x"] = x + 20 if side == "left" else x - 8
+					if ball["x"] < -8 or ball["x"] > 908:
+						side = "left" if ball["x"] > 908 else "right"
+						key = "leftScore" if side == "left" else "rightScore"
+						game_state[key] += 1
+						if game_state[key] == 7:
+							game_state["winner"] = "Hráč 1" if side == "left" else "Hráč 2"
+							ball["vx"] = ball["vy"] = 0
+						else:
+							ball.update(x=450, y=280, vx=350 if side == "left" else -350, vy=random.uniform(-90, 90))
+							game_state["serveTimer"] = 0.8
+			socketio.emit("game_state", game_state)
+
+
+if __name__ == "__main__":
+		threading.Thread(target=run_game, daemon=True).start()
 		socketio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
