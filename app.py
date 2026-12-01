@@ -1,9 +1,12 @@
 import os
 
-from flask import Flask
+from flask import Flask, request
+from flask_socketio import SocketIO, emit
 
 
 app = Flask(__name__)
+socketio = SocketIO(app)
+players = {}
 
 PAGE = r"""<!doctype html>
 <html lang="cs">
@@ -60,7 +63,18 @@ PAGE = r"""<!doctype html>
 		</section>
 	</main>
 	<script>
+	</script>
+	<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+	<script>
 		(() => {
+			const socket = io();
+			let playerNumber = 0;
+			const playerInputs = { 1: 0, 2: 0 };
+			socket.on("player_assignment", (data) => {
+				playerNumber = data.player;
+				document.querySelector(".eyebrow").textContent = `Lokální hra · Hráč ${playerNumber}`;
+			});
+			socket.on("player_input", (data) => { playerInputs[data.player] = data.direction; });
 			const canvas = document.getElementById("game");
 			const ctx = canvas.getContext("2d");
 			const W = canvas.width, H = canvas.height;
@@ -97,8 +111,8 @@ PAGE = r"""<!doctype html>
 
 			function update(dt) {
 				if (game.paused || game.winner) return;
-				const leftMove = Number(keys.has("s")) - Number(keys.has("w"));
-				const rightMove = Number(keys.has("arrowdown")) - Number(keys.has("arrowup"));
+				const leftMove = playerInputs[1];
+				const rightMove = playerInputs[2];
 				game.leftY = Math.max(16, Math.min(H - paddle.height - 16, game.leftY + leftMove * paddle.speed * dt));
 				game.rightY = Math.max(16, Math.min(H - paddle.height - 16, game.rightY + rightMove * paddle.speed * dt));
 				if (game.serveTimer > 0) { game.serveTimer = Math.max(0, game.serveTimer - dt); return; }
@@ -170,10 +184,17 @@ PAGE = r"""<!doctype html>
 				if (["arrowup", "arrowdown", " "].includes(key)) event.preventDefault();
 				if (key === " " && !event.repeat && !game.winner) game.paused = !game.paused;
 				if (key === "enter" && game.winner) restart();
-				keys.add(key);
+				if ((key === "w" || key === "s") && playerNumber) {
+					socket.emit("player_input", { direction: key === "w" ? -1 : 1, pressed: true });
+				}
 			});
-			window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase()));
-			window.addEventListener("blur", () => keys.clear());
+			window.addEventListener("keyup", (event) => {
+				const key = event.key.toLowerCase();
+				if ((key === "w" || key === "s") && playerNumber) socket.emit("player_input", { direction: key === "w" ? -1 : 1, pressed: false });
+			});
+			window.addEventListener("blur", () => {
+				if (playerNumber) socket.emit("player_input", { direction: 0, pressed: false });
+			});
 			serve(Math.random() < 0.5 ? -1 : 1);
 			requestAnimationFrame(frame);
 		})();
@@ -187,5 +208,33 @@ def index():
 		return PAGE
 
 
+@socketio.on("connect")
+def assign_player():
+		used = set(players.values())
+		player = next((number for number in (1, 2) if number not in used), None)
+		if player is None:
+			return False
+		players[request.sid] = player
+		emit("player_assignment", {"player": player})
+
+
+@socketio.on("player_input")
+def relay_player_input(data):
+		player = players.get(request.sid)
+		if player is None:
+			return
+		direction = data.get("direction")
+		if direction not in (-1, 1):
+			direction = 0
+		emit("player_input", {"player": player, "direction": direction}, broadcast=True)
+
+
+@socketio.on("disconnect")
+def release_player():
+		player = players.pop(request.sid, None)
+		if player:
+			emit("player_input", {"player": player, "direction": 0}, broadcast=True)
+
+
 if __name__ == "__main__":
-		app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
+		socketio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
