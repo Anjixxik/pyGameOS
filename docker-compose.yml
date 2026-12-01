@@ -1,0 +1,7 @@
+services:
+  game:
+    build: .
+    container_name: python-game
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
